@@ -6,7 +6,7 @@
   const els = {
     sidebar: $("#sidebar"), scrim: $("#scrim"), menuBtn: $("#menuBtn"),
     newChat: $("#newChat"), history: $("#history"),
-    spend: $("#spend"), spendBar: $("#spendBar"), spendCap: $("#spendCap"),
+    spend: $("#spend"), spendBar: $("#spendBar"), spendCap: $("#spendCap"), spendLabel: $("#spendLabel"),
     chatTitle: $("#chatTitle"), modeChip: $("#modeChip"), themeBtn: $("#themeBtn"),
     thread: $("#thread"), empty: $("#empty"), messages: $("#messages"), examples: $("#examples"),
     composer: $("#composer"), input: $("#input"), sendBtn: $("#sendBtn"),
@@ -307,14 +307,15 @@
     const a = document.createElement("a");
     try {
       if (btn) btn.disabled = true;
-      if (downloadUrl) {
-        a.href = downloadUrl;
-        a.download = downloadUrl.split("/").pop();
-      } else {
+      // Built from the blade shape, so it also works on hosts that don't keep files between requests.
+      if (shape) {
         const res = await fetch("/api/stl", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(shape) });
         if (!res.ok) throw new Error((await res.json()).error || "STL export failed");
         a.href = URL.createObjectURL(await res.blob());
-        a.download = `blade_${shape.airfoil}.stl`;
+        a.download = downloadUrl ? downloadUrl.split("/").pop() : `blade_${shape.airfoil}.stl`;
+      } else {
+        a.href = downloadUrl;
+        a.download = downloadUrl.split("/").pop();
       }
       document.body.append(a);
       a.click();
@@ -694,6 +695,7 @@
       const n = (turn.tools || []).length;
       const parts = [`${n} solver run${n === 1 ? "" : "s"}`];
       if (turn.mock) parts.push("mock, no API cost");
+      else if (turn.free) parts.push("free tier");
       else parts.push(`$${(turn.cost || 0).toFixed(4)}`);
       if (turn.seconds != null) parts.push(`${turn.seconds} s`);
       const meta = document.createElement("div");
@@ -784,35 +786,51 @@
     const out = [];
     turns.forEach((t) => {
       if (t.role === "user") out.push({ role: "user", content: t.text });
-      else if (t.text) out.push({ role: "assistant", content: t.text.replace(/^\*Mock mode:[^\n]*\n+/, "") });
+      else if (t.text) out.push({ role: "assistant", content: t.text.replace(/^\*(Mock|Demo) mode:[^\n]*\n+/, "") });
       else out.push({ role: "assistant", content: "" });
     });
     return out;
   }
 
   // ---------- server status + spend ----------
-  let status = { mock: false, budget: 0.1, spent: 0, model: "Claude Haiku 4.5", online: false };
+  let status = { mock: false, free: false, budget: 0.1, spent: 0, model: "Claude Haiku 4.5", online: false };
   function updateSpend(spent, budget) {
     if (typeof spent === "number") status.spent = spent;
     if (typeof budget === "number") status.budget = budget;
+    if (status.free) {
+      const perDay = status.questions_per_day || 0;
+      const left = Math.max(0, status.questions_left ?? perDay);
+      els.spendLabel.textContent = "Free questions left";
+      els.spend.textContent = `${left} of ${perDay}`;
+      els.spendBar.style.width = `${perDay ? Math.min(100, ((perDay - left) / perDay) * 100) : 0}%`;
+      els.spendCap.textContent = "Gemini free tier · resets daily";
+      return;
+    }
+    els.spendLabel.textContent = "Session spend";
     els.spend.textContent = `$${status.spent.toFixed(4)}`;
     els.spendBar.style.width = `${Math.min(100, (status.spent / (status.budget || 1)) * 100)}%`;
-    els.spendCap.textContent = status.mock
-      ? "Mock mode · no API calls"
-      : `Cap $${status.budget.toFixed(2)} · resets when the server restarts`;
+    els.spendCap.textContent = status.key_missing
+      ? "Demo mode · no AI key set on the server"
+      : status.mock
+        ? "Mock mode · no API calls"
+        : `Cap $${status.budget.toFixed(2)} · resets when the server restarts`;
   }
   async function loadStatus() {
     try {
       const res = await fetch("/api/status");
       const s = await res.json();
       status = { ...status, ...s, online: true };
-      els.modeChip.textContent = s.mock ? "Mock mode" : s.model.replace("Claude ", "");
+      els.modeChip.textContent = s.key_missing ? "Demo mode" : s.mock ? "Mock mode" : s.free ? "Gemini" : s.model.replace("Claude ", "");
       els.modeChip.classList.toggle("mock", !!s.mock);
-      els.modeChip.title = s.mock ? "No model is called; the solver still runs" : "Live: answers use the Anthropic API";
+      els.modeChip.title = s.key_missing
+        ? "No AI key is set on the server yet: a keyword match picks the tool, and the solver still runs"
+        : s.mock
+          ? "No model is called; the solver still runs"
+          : s.free ? "Live: answers use Google's Gemini API (free tier)" : "Live: answers use the Anthropic API";
       updateSpend(s.spent, s.budget);
     } catch (e) {
       els.modeChip.textContent = "Server offline";
-      els.modeChip.title = "Start it with: python3 app.py";
+      els.modeChip.title = "Could not reach the Ask the Blade server";
     }
   }
 
@@ -871,7 +889,7 @@
     }
     const history = buildHistory(current.turns);
     const userTurn = { id: uid(), role: "user", text };
-    const aiTurn = { id: uid(), role: "assistant", text: "", tools: [], pending: true, cost: 0, mock: !!status.mock };
+    const aiTurn = { id: uid(), role: "assistant", text: "", tools: [], pending: true, cost: 0, mock: !!status.mock, free: !!status.free };
     current.turns.push(userTurn, aiTurn);
     current.updated = Date.now();
     saveChats();
@@ -906,13 +924,14 @@
       }
     } catch (err) {
       if (err.name === "AbortError") aiTurn.error = aiTurn.error || "Stopped before the answer finished.";
-      else aiTurn.error = "Could not reach the Ask the Blade server. Check that python3 app.py is still running.";
+      else aiTurn.error = "Could not reach the Ask the Blade server. Check your connection and try again.";
     } finally {
       aiTurn.pending = false;
       aiTurn.tools.forEach((t) => { if (t.status === "running") t.status = "stopped"; });
       if (!aiTurn.text && !aiTurn.error) aiTurn.error = "The server closed the connection without an answer.";
       controller = null;
       setBusy(false);
+      if (status.free) loadStatus();
       current && (current.updated = Date.now());
       saveChats();
       updateTurn(aiTurn);

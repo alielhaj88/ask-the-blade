@@ -1,6 +1,6 @@
 # Ask the Blade
 
-A prototype that lets you ask plain-English questions about a 20 m wind turbine rotor. A language model (Claude Haiku 4.5) picks a solver function as a tool, a blade element momentum (BEM) solver runs the calculation, and the model reports the numbers the solver returned. The model never does the physics itself.
+A prototype that lets you ask plain-English questions about a 20 m wind turbine rotor. A language model (Google's Gemini on its free tier, or Claude Haiku 4.5) picks a solver function as a tool, a blade element momentum (BEM) solver runs the calculation, and the model reports the numbers the solver returned. The model never does the physics itself.
 
 **Status: SHIP 2.** Built as part of a computational engineering portfolio. It can design a blade, sweep inputs, search for better chord and twist, compare real airfoils, search a whole design space under thrust and area limits, and export the blade as a 3D STL.
 
@@ -38,11 +38,14 @@ pip install -r requirements.txt
 python3 app.py --mock
 ```
 
-**With the live agent.** Create a `.env` file next to `app.py` containing:
+**With the live agent.** Create a `.env` file next to `app.py` containing either key:
 
 ```
+GEMINI_API_KEY=your-key-here
 ANTHROPIC_API_KEY=your-key-here
 ```
+
+With both set, Gemini is used. Set `LLM_PROVIDER=claude` to use Claude instead, or `GEMINI_MODEL` to pick a Gemini model.
 
 Then:
 
@@ -59,6 +62,15 @@ python3 evals.py
 ``` Each question costs roughly $0.01 to $0.02. The server stops at a $0.10 spending cap per run; change it with `--budget 0.25`.
 
 Never commit `.env`. It is listed in `.gitignore`.
+
+## Hosting on Vercel
+
+The repo deploys to Vercel as it is. `web/` is served as static files, and the four files in `api/` run the same request handler as `app.py` as Python functions.
+
+- Add `GEMINI_API_KEY` under the Vercel project's Settings > Environment Variables, then redeploy.
+- Without a key, the hosted app runs in demo mode: a keyword match picks the tool and the solver still runs.
+- On the Gemini free tier each visitor gets 20 questions a day (`QUESTIONS_PER_VISITOR` changes it). With Claude, `BUDGET_DOLLARS` sets the spending cap. Both limits are kept in memory, so they reset when Vercel starts a new instance.
+- STL downloads are built on each request, not saved on the server.
 
 ## Third-party material
 

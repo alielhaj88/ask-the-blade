@@ -1,12 +1,16 @@
-"""Ask the Blade: a local web interface for the BEM solver agent.
+"""Ask the Blade: a web interface for the BEM solver agent.
 
-Run it:
-    python3 app.py              real agent (uses the Anthropic API)
+Run it locally:
+    python3 app.py              real agent (Gemini if GEMINI_API_KEY is set, else Claude if ANTHROPIC_API_KEY is set)
     python3 app.py --mock       no API calls; the solver still runs for real
 Options:
     --port 8000                 which port to serve on
-    --budget 0.10               spending cap in dollars for this server session
+    --budget 0.10               spending cap in dollars for this server session (Claude only)
 Then open http://localhost:8000
+
+Hosted on Vercel, the files in api/ reuse Handler from this file and web/ is served as static files.
+Settings come from environment variables: GEMINI_API_KEY or ANTHROPIC_API_KEY, LLM_PROVIDER, GEMINI_MODEL,
+BUDGET_DOLLARS and QUESTIONS_PER_VISITOR (questions each visitor can ask per day on the free Gemini tier).
 """
 import argparse
 import json
@@ -40,12 +44,42 @@ from bem_core import POLARS  # noqa: E402
 from blade_geometry import build_mesh, stl_text  # noqa: E402
 
 PRICE_IN, PRICE_OUT = 1e-6, 5e-6  # Claude Haiku 4.5, dollars per token
-MODEL_LABEL = "Claude Haiku 4.5"
+MODEL_LABELS = {"claude": "Claude Haiku 4.5", "gemini": "Gemini (free tier)", "mock": "Mock mode"}
 MAX_HISTORY_PAIRS = 6
 
-CONFIG = {"mock": False, "budget": 0.10}
+
+def env_number(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+CONFIG = {"mock": False, "budget": env_number("BUDGET_DOLLARS", 0.10),
+          "per_visitor": int(env_number("QUESTIONS_PER_VISITOR", 20))}
 SPEND = {"dollars": 0.0}
 SPEND_LOCK = threading.Lock()
+VISITS = {}  # visitor -> (day, questions asked). Kept in memory, so it is a soft limit on a hosted server.
+
+
+def mode():
+    """mock, claude or gemini. --mock forces mock; otherwise it follows the keys that are set."""
+    return "mock" if CONFIG["mock"] else agent.provider()
+
+
+def visitor_left(visitor, count=False):
+    """Questions this visitor has left today on the free tier. count=True uses one up."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    with SPEND_LOCK:
+        seen_day, used = VISITS.get(visitor, (day, 0))
+        if seen_day != day:
+            used = 0
+        if count:
+            used += 1
+            if len(VISITS) > 5000:
+                VISITS.clear()
+            VISITS[visitor] = (day, used)
+        return max(0, CONFIG["per_visitor"] - used)
 
 
 # ---------- helpers ----------
@@ -84,6 +118,13 @@ def clean_history(raw):
 
 def friendly_error(e):
     name = type(e).__name__
+    if isinstance(e, agent.GeminiError):
+        print(f"  Gemini error ({e.kind}): {e}")
+        return {
+            "busy": "The free Gemini quota is busy or used up for now. Wait a minute and try again.",
+            "key": "The Gemini API key was rejected or is missing. Check GEMINI_API_KEY in the server settings.",
+            "model": "None of the Gemini models this app uses are available for this key. Set GEMINI_MODEL to one that is.",
+        }.get(e.kind, "The Gemini API returned an error. Try again in a moment.")
     if name == "AuthenticationError":
         return "The API key was rejected. Check ANTHROPIC_API_KEY in your .env file."
     if name == "APIConnectionError":
@@ -232,7 +273,7 @@ def mock_answer(tool, inputs, result):
     )
 
 
-def run_mock(question, send):
+def run_mock(question, send, note=None):
     inputs = extract_inputs(question)
     tools = pick_mock_tools(question)
     parts = []
@@ -255,21 +296,34 @@ def run_mock(question, send):
             send("tool_result", {"id": call_id, "name": name, "input": tool_input, "output": str(e), "is_error": True})
             parts.append(f"The solver refused this request: {e}.")
     time.sleep(0.3)
-    send("answer", {"text": "*Mock mode: no model was called. This summary is generated from the tool results.*\n\n" + "\n\n".join(parts)})
+    note = note or "*Mock mode: no model was called. This summary is generated from the tool results.*"
+    send("answer", {"text": note + "\n\n" + "\n\n".join(parts)})
+
+
+NO_KEY_NOTE = ("*Demo mode: no AI key is set on this server yet, so a keyword match picked the tool instead of a model. "
+               "The solver results below are real.*")
 
 
 # ---------- real agent ----------
 
-def run_real(question, history, send):
-    with SPEND_LOCK:
-        if SPEND["dollars"] >= CONFIG["budget"]:
-            send("error", {"message": f"The ${CONFIG['budget']:.2f} spending cap for this server session is reached. "
-                                      "Restart the server to reset it, or start it with a higher --budget."})
+def run_real(question, history, send, visitor="local"):
+    free = mode() == "gemini"
+    if free:
+        if visitor_left(visitor) <= 0:
+            send("error", {"message": f"You have used today's {CONFIG['per_visitor']} free questions. "
+                                      "Come back tomorrow, or run the project locally with your own key."})
             return
+        visitor_left(visitor, count=True)
+    else:
+        with SPEND_LOCK:
+            if SPEND["dollars"] >= CONFIG["budget"]:
+                send("error", {"message": f"The ${CONFIG['budget']:.2f} spending cap for this server session is reached. "
+                                          "Restart the server to reset it, or start it with a higher --budget."})
+                return
 
     def on_event(kind, data):
         if kind == "usage":
-            cost = data["in"] * PRICE_IN + data["out"] * PRICE_OUT
+            cost = 0.0 if free else data["in"] * PRICE_IN + data["out"] * PRICE_OUT
             with SPEND_LOCK:
                 SPEND["dollars"] += cost
                 spent = SPEND["dollars"]
@@ -321,6 +375,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/"):
             print(f"  {self.command} {self.path}")
 
+    def visitor(self):
+        forwarded = self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP") or ""
+        return forwarded.split(",")[0].strip() or self.client_address[0]
+
     def send_json(self, status, payload):
         body = json.dumps(payload).encode()
         self.send_response(status)
@@ -334,8 +392,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             with SPEND_LOCK:
                 spent = SPEND["dollars"]
-            return self.send_json(200, {"mock": CONFIG["mock"], "model": MODEL_LABEL,
-                                        "budget": CONFIG["budget"], "spent": spent})
+            current = mode()
+            payload = {"mock": current == "mock", "provider": current, "model": MODEL_LABELS[current],
+                       "budget": CONFIG["budget"], "spent": spent, "free": current == "gemini",
+                       "key_missing": current == "mock" and not CONFIG["mock"]}
+            if current == "gemini":
+                payload["questions_left"] = visitor_left(self.visitor())
+                payload["questions_per_day"] = CONFIG["per_visitor"]
+            return self.send_json(200, payload)
         if path.startswith("/exports/"):
             exports = Path(agent.EXPORT_DIR).resolve()
             file = (exports / path[len("/exports/"):]).resolve()
@@ -408,10 +472,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not question:
                 send("error", {"message": "Type a question first."})
-            elif CONFIG["mock"]:
-                run_mock(question, send)
+            elif mode() == "mock":
+                run_mock(question, send, None if CONFIG["mock"] else NO_KEY_NOTE)
             else:
-                run_real(question, history, send)
+                run_real(question, history, send, self.visitor())
         except Exception as e:
             send("error", {"message": friendly_error(e)})
         send("done", {"seconds": round(time.time() - started, 1)})
@@ -422,13 +486,19 @@ def main():
     parser.add_argument("--mock", action="store_true", help="no API calls; the solver still runs")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8000)))
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    parser.add_argument("--budget", type=float, default=0.10, help="spending cap in dollars for this session")
+    parser.add_argument("--budget", type=float, default=CONFIG["budget"], help="spending cap in dollars for this session (Claude only)")
     args = parser.parse_args()
     CONFIG["mock"], CONFIG["budget"] = args.mock, args.budget
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    mode = "MOCK (no API calls)" if args.mock else f"LIVE ({MODEL_LABEL}, cap ${args.budget:.2f})"
-    print(f"\n  Ask the Blade  ·  {mode}\n  Open http://localhost:{args.port}\n  Press Ctrl+C to stop.\n")
+    current = mode()
+    if current == "mock":
+        label = "MOCK (no API calls)" if args.mock else "MOCK (no GEMINI_API_KEY or ANTHROPIC_API_KEY found)"
+    elif current == "gemini":
+        label = f"LIVE ({MODEL_LABELS['gemini']}, {CONFIG['per_visitor']} questions per visitor per day)"
+    else:
+        label = f"LIVE ({MODEL_LABELS['claude']}, cap ${args.budget:.2f})"
+    print(f"\n  Ask the Blade  ·  {label}\n  Open http://localhost:{args.port}\n  Press Ctrl+C to stop.\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

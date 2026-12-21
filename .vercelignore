@@ -1,0 +1,10 @@
+.env
+.env.*
+.claude/
+CLAUDE.md
+__pycache__/
+*.pyc
+.venv/
+exports/
+tool_log.jsonl
+test_results.json

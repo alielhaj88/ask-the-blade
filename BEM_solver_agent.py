@@ -1,4 +1,3 @@
-import anthropic
 import os
 from bem_core import design_blade, solve_rotor, V_inf, R, r, POLARS
 from chord_opt import optimize_chord
@@ -8,8 +7,36 @@ from blade_geometry import build_mesh, write_stl, is_watertight, signed_volume
 import numpy as np
 import json
 from datetime import datetime
+from urllib import error as urlerror, request as urlrequest
 
-client = anthropic.Anthropic()
+# Which model answers questions. LLM_PROVIDER can be "gemini", "claude" or "mock".
+# Without it, the first key found wins: GEMINI_API_KEY, then ANTHROPIC_API_KEY. No key means mock mode.
+CLAUDE_MODEL = "claude-haiku-4-5-20251001"
+# Free-tier friendly models, tried in order when one is busy or retired. GEMINI_MODEL pins one to try first.
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+
+
+def provider():
+    chosen = os.environ.get("LLM_PROVIDER", "").strip().lower()
+    if chosen in ("gemini", "claude", "mock"):
+        return chosen
+    if os.environ.get("GEMINI_API_KEY", "").strip():
+        return "gemini"
+    if os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        return "claude"
+    return "mock"
+
+
+_claude = None
+
+
+def claude_client():
+    # Created on first use, so the app still starts without the anthropic package or a key.
+    global _claude
+    if _claude is None:
+        import anthropic
+        _claude = anthropic.Anthropic()
+    return _claude
 
 DEFAULT_QUESTION = "At tip-speed ratio 7 with 3 blades, angle of attack 6 degrees and chord cap 2.0 m, which matters more for Cp: changing the design angle of attack or changing the chord cap?"
 
@@ -147,7 +174,9 @@ LIMIT_RANGES = {
     "max_thrust_N": (10000, 100000),
     "max_blade_area_m2": (5, 60),
 }
-EXPORT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
+# Hosted platforms like Vercel only allow writing under /tmp.
+WRITE_DIR = "/tmp" if os.environ.get("VERCEL") else os.path.dirname(os.path.abspath(__file__))
+EXPORT_DIR = os.path.join(WRITE_DIR, "exports")
 
 def check_inputs(tool_input, keys=RANGES):
     """Raise ValueError for a missing or out-of-range input. Returns the airfoil name."""
@@ -325,7 +354,7 @@ ALL_TOOLS = [design_blade_tool, sweep_blade_count_tool, sweep_tsr_tool, sweep_ao
              optimize_chord_tool, optimize_twist_tool, optimize_blade_tool, compare_airfoils_tool,
              optimize_design_tool, export_blade_stl_tool]
 
-LOG_FILE = "tool_log.jsonl"
+LOG_FILE = os.path.join("/tmp", "tool_log.jsonl") if os.environ.get("VERCEL") else "tool_log.jsonl"
 
 def log_tool_call(name, tool_input, content, is_error):
     entry = {
@@ -335,8 +364,11 @@ def log_tool_call(name, tool_input, content, is_error):
         "is_error": is_error,
         "output": content,
     }
-    with open(LOG_FILE, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass  # a read-only disk must not stop the answer
 
 SYSTEM_PROMPT = """You answer questions about wind turbine blade designs using a blade element momentum (BEM) solver that you can only reach through your tools. You do no physics yourself.
 
@@ -378,17 +410,40 @@ def trim_result(content):
         return content
     return content[:MAX_RESULT_CHARS] + f"... [truncated, {len(content)} characters in total]"
 
+def run_tool_call(name, tool_input, seen):
+    """Run one tool call with the repeat guard. Returns (content, is_error)."""
+    call_key = (name, json.dumps(tool_input, sort_keys=True))
+    seen[call_key] = seen.get(call_key, 0) + 1
+    if seen[call_key] > 2:
+        return "You already made this exact call twice. Stop calling tools and answer with what you have.", True
+    if name not in TOOLS:
+        return f"There is no tool called {name}.", True
+    try:
+        return trim_result(json.dumps(TOOLS[name](tool_input))), False
+    except ValueError as e:
+        return str(e), True
+    except Exception as e:
+        return f"Tool failed with {type(e).__name__}: {e}", True
+
+
 def ask_agent(question, history=None, on_event=None):
     # history: earlier turns as [{"role": "user"/"assistant", "content": "text"}]
     # on_event(kind, data): optional callback so an interface can show each step live
+    if provider() == "gemini":
+        return ask_agent_gemini(question, history, on_event)
+    return ask_agent_claude(question, history, on_event)
+
+
+def ask_agent_claude(question, history=None, on_event=None):
     emit = on_event or (lambda kind, data: None)
+    client = claude_client()
     messages = list(history or []) + [{"role": "user", "content": question}]
     tool_calls = []
     seen = {}
 
     for step in range(5):
         response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
+            model=CLAUDE_MODEL,
             max_tokens=500,
             system=SYSTEM_PROMPT,
             tools=ALL_TOOLS,
@@ -405,23 +460,8 @@ def ask_agent(question, history=None, on_event=None):
         tool_results = []
         for block in response.content:
             if block.type == "tool_use":
-                call_key = (block.name, json.dumps(block.input, sort_keys=True))
-                seen[call_key] = seen.get(call_key, 0) + 1
                 emit("tool_start", {"id": block.id, "name": block.name, "input": block.input})
-                if seen[call_key] > 2:
-                    content = "You already made this exact call twice. Stop calling tools and answer with what you have."
-                    is_error = True
-                else:
-                    try:
-                        result = TOOLS[block.name](block.input)
-                        content = trim_result(json.dumps(result))
-                        is_error = False
-                    except ValueError as e:
-                        content = str(e)
-                        is_error = True
-                    except Exception as e:
-                        content = f"Tool failed with {type(e).__name__}: {e}"
-                        is_error = True
+                content, is_error = run_tool_call(block.name, block.input, seen)
                 log_tool_call(block.name, block.input, content, is_error)
                 emit("tool_result", {"id": block.id, "name": block.name, "input": block.input, "output": content, "is_error": is_error})
                 tool_calls.append({"tool": block.name, "input": block.input, "output": content, "is_error": is_error})
@@ -438,6 +478,157 @@ def ask_agent(question, history=None, on_event=None):
     else:
         answer = "".join(b.text for b in response.content if b.type == "text")
     return answer, tool_calls, messages
+
+
+# ---------- Gemini (Google AI Studio key, free tier) ----------
+
+class GeminiError(Exception):
+    """A Gemini API failure. kind is busy, key, model or upstream."""
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def gemini_schema(schema):
+    """The tool schemas above, in the subset of OpenAPI that Gemini's function declarations accept."""
+    out = {}
+    for key in ("type", "description", "enum"):
+        if key in schema:
+            out[key] = schema[key]
+    if "properties" in schema:
+        out["properties"] = {k: gemini_schema(v) for k, v in schema["properties"].items()}
+    if schema.get("required"):
+        out["required"] = list(schema["required"])
+    return out
+
+
+GEMINI_TOOLS = [{"functionDeclarations": [
+    {"name": t["name"], "description": t["description"], "parameters": gemini_schema(t["input_schema"])}
+    for t in ALL_TOOLS
+]}]
+INTEGER_KEYS = {"num_blades"}
+
+
+def clean_gemini_args(args):
+    """Gemini sends every number as a float, so turn whole-number blade counts back into integers."""
+    out = dict(args or {})
+    for key in INTEGER_KEYS:
+        value = out.get(key)
+        if isinstance(value, float) and value.is_integer():
+            out[key] = int(value)
+    return out
+
+
+def gemini_post(model, body, timeout=90):
+    """One generateContent call. The key goes in a header, never in the URL."""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise GeminiError("key", "GEMINI_API_KEY is not set")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    req = urlrequest.Request(url, data=json.dumps(body).encode(), method="POST",
+                             headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as res:
+            return json.loads(res.read())
+    except urlerror.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        if e.code == 429:
+            raise GeminiError("busy", detail)
+        if e.code in (401, 403) or "API_KEY" in detail or "API key" in detail:
+            raise GeminiError("key", detail)
+        if e.code == 404:
+            raise GeminiError("model", detail)
+        raise GeminiError("upstream", f"HTTP {e.code}: {detail}")
+    except (urlerror.URLError, TimeoutError, OSError) as e:
+        raise GeminiError("upstream", str(e))
+
+
+def gemini_models():
+    pinned = os.environ.get("GEMINI_MODEL", "").strip()
+    chain = ([pinned] if pinned else []) + GEMINI_MODELS
+    return [m for i, m in enumerate(chain) if m and m not in chain[:i]]
+
+
+def ask_agent_gemini(question, history=None, on_event=None):
+    emit = on_event or (lambda kind, data: None)
+    contents = [{"role": "model" if t["role"] == "assistant" else "user", "parts": [{"text": t["content"]}]}
+                for t in (history or [])]
+    contents.append({"role": "user", "parts": [{"text": question}]})
+    tool_calls = []
+    seen = {}
+    model = None  # picked on the first call, then kept for the whole question
+    answer = None
+
+    for step in range(5):
+        body = {
+            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+            "contents": contents,
+            "tools": GEMINI_TOOLS,
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+        }
+        if model is None:
+            last = None
+            for candidate in gemini_models():
+                try:
+                    data = gemini_post(candidate, body)
+                    model = candidate
+                    break
+                except GeminiError as e:
+                    if e.kind not in ("busy", "model"):
+                        raise
+                    last = e
+            if model is None:
+                raise last
+        else:
+            data = gemini_post(model, body)
+
+        meta = data.get("usageMetadata") or {}
+        tokens_in = meta.get("promptTokenCount", 0)
+        tokens_out = meta.get("candidatesTokenCount", 0) + meta.get("thoughtsTokenCount", 0)
+        USAGE["in"] += tokens_in
+        USAGE["out"] += tokens_out
+        emit("usage", {"in": tokens_in, "out": tokens_out, "model": model})
+
+        if (data.get("promptFeedback") or {}).get("blockReason"):
+            raise GeminiError("upstream", "Gemini blocked this question")
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise GeminiError("upstream", "Gemini returned no answer")
+        content = candidates[0].get("content") or {"role": "model", "parts": []}
+        content.setdefault("role", "model")
+        parts = content.get("parts") or []
+        contents.append(content)  # sent back as-is, so any thought signatures stay attached
+
+        calls = [p["functionCall"] for p in parts if isinstance(p, dict) and "functionCall" in p]
+        if not calls:
+            answer = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+            break
+
+        responses = []
+        for i, call in enumerate(calls):
+            name = call.get("name", "")
+            tool_input = clean_gemini_args(call.get("args"))
+            call_id = call.get("id") or f"gemini_{step}_{i}"
+            emit("tool_start", {"id": call_id, "name": name, "input": tool_input})
+            output, is_error = run_tool_call(name, tool_input, seen)
+            log_tool_call(name, tool_input, output, is_error)
+            emit("tool_result", {"id": call_id, "name": name, "input": tool_input, "output": output, "is_error": is_error})
+            tool_calls.append({"tool": name, "input": tool_input, "output": output, "is_error": is_error})
+            if is_error:
+                payload = {"error": output}
+            else:
+                try:
+                    payload = {"result": json.loads(output)}
+                except ValueError:
+                    payload = {"result": output}  # trimmed results are no longer valid JSON
+            reply = {"name": name, "response": payload}
+            if call.get("id"):
+                reply["id"] = call["id"]
+            responses.append({"functionResponse": reply})
+        contents.append({"role": "user", "parts": responses})
+
+    return answer, tool_calls, contents
 
 if __name__ == "__main__":
     answer, tool_calls, messages = ask_agent(DEFAULT_QUESTION)
