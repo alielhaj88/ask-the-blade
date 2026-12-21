@@ -438,7 +438,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/mesh", "/api/stl"):
+        path = self.path.split("?")[0]  # Vercel's rewrite adds ?path=... to the URL
+        if path not in ("/api/chat", "/api/mesh", "/api/stl"):
             return self.send_error(404)
         length = int(self.headers.get("Content-Length") or 0)
         if length > 200_000:
@@ -448,12 +449,12 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send_json(400, {"error": "Request body is not valid JSON."})
 
-        if self.path in ("/api/mesh", "/api/stl"):
+        if path in ("/api/mesh", "/api/stl"):
             try:
                 verts, faces = geometry_from_body(body)
             except (ValueError, TypeError) as e:
                 return self.send_json(400, {"error": str(e)})
-            if self.path == "/api/mesh":
+            if path == "/api/mesh":
                 return self.send_json(200, {"positions": verts.round(4).ravel().tolist(),
                                             "indices": faces.ravel().tolist()})
             data = stl_text(verts, faces).encode()
