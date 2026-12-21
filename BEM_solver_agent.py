@@ -7,6 +7,7 @@ from blade_geometry import build_mesh, write_stl, is_watertight, signed_volume
 import numpy as np
 import json
 from datetime import datetime
+import time
 from urllib import error as urlerror, request as urlrequest
 
 # Which model answers questions. LLM_PROVIDER can be "gemini", "claude" or "mock".
@@ -532,8 +533,8 @@ def gemini_post(model, body, timeout=90):
             return json.loads(res.read())
     except urlerror.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]
-        if e.code == 429:
-            raise GeminiError("busy", detail)
+        if e.code in (429, 500, 503):
+            raise GeminiError("busy", detail)  # quota used up or the model is overloaded: try the next one
         if e.code in (401, 403) or "API_KEY" in detail or "API key" in detail:
             raise GeminiError("key", detail)
         if e.code == 404:
@@ -581,7 +582,13 @@ def ask_agent_gemini(question, history=None, on_event=None):
             if model is None:
                 raise last
         else:
-            data = gemini_post(model, body)
+            try:
+                data = gemini_post(model, body)
+            except GeminiError as e:
+                if e.kind != "busy":
+                    raise
+                time.sleep(2)  # one retry on the same model, so its thought signatures still match
+                data = gemini_post(model, body)
 
         meta = data.get("usageMetadata") or {}
         tokens_in = meta.get("promptTokenCount", 0)

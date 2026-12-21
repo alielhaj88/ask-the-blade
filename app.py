@@ -62,6 +62,13 @@ SPEND_LOCK = threading.Lock()
 VISITS = {}  # visitor -> (day, questions asked). Kept in memory, so it is a soft limit on a hosted server.
 
 
+def refund_visitor(visitor):
+    with SPEND_LOCK:
+        day, used = VISITS.get(visitor, (None, 0))
+        if used > 0:
+            VISITS[visitor] = (day, used - 1)
+
+
 def mode():
     """mock, claude or gemini. --mock forces mock; otherwise it follows the keys that are set."""
     return "mock" if CONFIG["mock"] else agent.provider()
@@ -333,7 +340,12 @@ def run_real(question, history, send, visitor="local"):
         else:
             send(kind, data)
 
-    answer, _, _ = agent.ask_agent(question, history, on_event)
+    try:
+        answer, _, _ = agent.ask_agent(question, history, on_event)
+    except agent.GeminiError:
+        if free:
+            refund_visitor(visitor)  # Google's failure shouldn't cost the visitor a question
+        raise
     if answer is None:
         send("error", {"message": "The agent used all 5 steps without finishing. Try a narrower question."})
     elif not answer.strip():
