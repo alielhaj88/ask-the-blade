@@ -140,7 +140,8 @@ def friendly_error(e):
         return "The API is rate limiting requests. Wait a few seconds and try again."
     if name in ("APIStatusError", "InternalServerError", "OverloadedError"):
         return "The API returned an error. Try again in a moment."
-    return f"{name}: {e}"
+    print(f"  Unexpected error: {name}: {e}")  # full detail stays in the server log
+    return "Something went wrong on the server. Try again in a moment."
 
 
 # ---------- mock agent (no API calls, real solver) ----------
@@ -388,8 +389,10 @@ class Handler(BaseHTTPRequestHandler):
             print(f"  {self.command} {self.path}")
 
     def visitor(self):
-        forwarded = self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP") or ""
-        return forwarded.split(",")[0].strip() or self.client_address[0]
+        # On Vercel these are set by Vercel itself (a visitor can't fake them). Locally there is no proxy.
+        forwarded = (self.headers.get("X-Vercel-Forwarded-For") or self.headers.get("X-Real-IP")
+                     or self.headers.get("X-Forwarded-For") or "")
+        return forwarded.split(",")[0].strip()[:64] or self.client_address[0]
 
     def send_json(self, status, payload):
         body = json.dumps(payload).encode()
@@ -441,7 +444,12 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]  # Vercel's rewrite adds ?path=... to the URL
         if path not in ("/api/chat", "/api/mesh", "/api/stl"):
             return self.send_error(404)
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.send_json(400, {"error": "Bad Content-Length."})
+        if length < 0:
+            return self.send_json(400, {"error": "Bad Content-Length."})
         if length > 200_000:
             return self.send_json(413, {"error": "Request too large."})
         try:

@@ -424,7 +424,8 @@ def run_tool_call(name, tool_input, seen):
     except ValueError as e:
         return str(e), True
     except Exception as e:
-        return f"Tool failed with {type(e).__name__}: {e}", True
+        print(f"  Tool {name} failed: {type(e).__name__}: {e}")  # detail stays in the server log
+        return "The tool failed with an internal error. Try different inputs or answer with what you have.", True
 
 
 def ask_agent(question, history=None, on_event=None):
