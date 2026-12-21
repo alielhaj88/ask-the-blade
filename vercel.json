@@ -3,9 +3,15 @@
   "framework": null,
   "outputDirectory": "web",
   "functions": {
-    "api/*.py": {
+    "api/index.py": {
       "maxDuration": 300,
       "excludeFiles": "{assets/**,exports/**,*.pdf,*.png,tool_log.jsonl,test_results.json}"
     }
-  }
+  },
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "/api/index"
+    }
+  ]
 }

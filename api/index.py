@@ -1,4 +1,4 @@
-"""Vercel function. All four files in api/ run the same request handler as the local server in app.py."""
+"""Vercel function. Every /api/* request is routed here (see vercel.json), so one process keeps the visitor counts."""
 import os
 import sys
 

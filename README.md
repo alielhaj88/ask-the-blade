@@ -65,7 +65,7 @@ Never commit `.env`. It is listed in `.gitignore`.
 
 ## Hosting on Vercel
 
-The repo deploys to Vercel as it is. `web/` is served as static files, and the four files in `api/` run the same request handler as `app.py` as Python functions.
+The repo deploys to Vercel as it is. `web/` is served as static files, and `api/index.py` runs the same request handler as `app.py` as one Python function for every `/api/*` path.
 
 - Add `GEMINI_API_KEY` under the Vercel project's Settings > Environment Variables, then redeploy.
 - Without a key, the hosted app runs in demo mode: a keyword match picks the tool and the solver still runs.
