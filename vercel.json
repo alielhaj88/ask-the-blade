@@ -4,7 +4,7 @@
   "outputDirectory": "web",
   "functions": {
     "api/*.py": {
-      "maxDuration": 120,
+      "maxDuration": 300,
       "excludeFiles": "{assets/**,exports/**,*.pdf,*.png,tool_log.jsonl,test_results.json}"
     }
   }

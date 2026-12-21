@@ -520,7 +520,7 @@ def clean_gemini_args(args):
     return out
 
 
-def gemini_post(model, body, timeout=90):
+def gemini_post(model, body, timeout=40):
     """One generateContent call. The key goes in a header, never in the URL."""
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key:
@@ -540,7 +540,11 @@ def gemini_post(model, body, timeout=90):
         if e.code == 404:
             raise GeminiError("model", detail)
         raise GeminiError("upstream", f"HTTP {e.code}: {detail}")
-    except (urlerror.URLError, TimeoutError, OSError) as e:
+    except TimeoutError as e:
+        raise GeminiError("busy", f"{model} did not answer in {timeout} s")  # a stalled model counts as busy
+    except (urlerror.URLError, OSError) as e:
+        if "timed out" in str(e):
+            raise GeminiError("busy", f"{model} did not answer in {timeout} s")
         raise GeminiError("upstream", str(e))
 
 
@@ -572,7 +576,7 @@ def ask_agent_gemini(question, history=None, on_event=None):
             last = None
             for candidate in gemini_models():
                 try:
-                    data = gemini_post(candidate, body)
+                    data = gemini_post(candidate, body, timeout=25)
                     model = candidate
                     break
                 except GeminiError as e:
